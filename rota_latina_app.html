@@ -764,7 +764,6 @@ details#cal-manual summary::-webkit-details-marker{display:none}
   <div class="subtab-panel active" id="sub-receitas">
     <button class="btn btn-green btn-full" onclick="abrirNovaReserva()">➕ Nova Hospedagem</button>
     <button class="btn btn-navy btn-full" style="margin-top:8px" onclick="abrirColar()">📥 Importar reserva (e-mail ou PDF)</button>
-    <button class="btn btn-navy btn-full" style="margin-top:8px" onclick="importarDaPlanilha()">📊 Importar da planilha</button>
     <div class="filters" style="margin-top:10px">
       <select class="form-control" id="filtro-rec-plat" onchange="renderReceitas()">
         <option value="">Todas plataformas</option>
@@ -1110,7 +1109,7 @@ details#cal-manual summary::-webkit-details-marker{display:none}
         </div>
       </div>
       <button class="btn btn-green btn-full" onclick="salvarConfig()">✅ Salvar Configurações</button>
-      <div style="margin-top:14px;text-align:center;font-size:0.75rem;color:var(--silver)">Rota Latina — versão 5.10</div>
+      <div style="margin-top:14px;text-align:center;font-size:0.75rem;color:var(--silver)">Rota Latina — versão 5.11</div>
     </div>
   </div>
 
@@ -7033,182 +7032,6 @@ function limparOrfas() {
   });
   renderCalendario(); renderMapa(); renderConferencia();
   toast('🗑️ Dias soltos removidos');
-}
-
-/* ═══════ v5.10 · importar reservas da planilha ═══════
-   O Claude escreve as reservas numa planilha Google do dono do app (só ele tem acesso).
-   O app lê essa planilha com o login Google de quem está usando (leitura apenas),
-   pula o que já existe (pelo código da reserva) e grava igual à Nova Hospedagem. */
-var PLANILHA_RESERVAS_ID = '1BwEw716yBls6a_FbVS6lsNnCF-TsJ90fQFm_-eRrp5Q';
-var PLANILHA_RESERVAS_ABA = 'Reservas';
-var _tokenPlanilha = null, _tokenPlanilhaAte = 0;
-
-async function _pegarTokenPlanilha() {
-  if (_tokenPlanilha && Date.now() < _tokenPlanilhaAte) return _tokenPlanilha;
-  var fb = window._fb;
-  if (!fb || !fb.auth || !fb.auth.currentUser) throw new Error('Faça login primeiro.');
-  var m = await import('https://www.gstatic.com/firebasejs/10.13.0/firebase-auth.js');
-  var provider = new m.GoogleAuthProvider();
-  provider.addScope('https://www.googleapis.com/auth/spreadsheets.readonly');
-  if (fb.auth.currentUser.email) provider.setCustomParameters({ login_hint: fb.auth.currentUser.email });
-  var res = await m.reauthenticateWithPopup(fb.auth.currentUser, provider);
-  var cred = m.GoogleAuthProvider.credentialFromResult(res);
-  if (!cred || !cred.accessToken) throw new Error('O Google não liberou a leitura da planilha.');
-  _tokenPlanilha = cred.accessToken;
-  _tokenPlanilhaAte = Date.now() + 50 * 60 * 1000;   /* o Google dá 1 hora; renova antes */
-  return _tokenPlanilha;
-}
-
-/* células da planilha → valores do app */
-function _celTxt(v) { return (v === null || v === undefined) ? '' : String(v).trim(); }
-function _celNum(v) {
-  if (typeof v === 'number') return v;
-  var s = _celTxt(v);
-  if (!s) return 0;
-  if (s.indexOf(',') >= 0) return parseBRL(s);              /* 1.234,56 */
-  var n = parseFloat(s.replace(/[^\d.-]/g, ''));            /* 1234.56 */
-  return isNaN(n) ? 0 : n;
-}
-function _celData(v) {
-  if (typeof v === 'number' && v > 20000) {                 /* número de série do Sheets */
-    var d = new Date(Date.UTC(1899, 11, 30) + Math.round(v) * 86400000);
-    return d.getUTCFullYear() + '-' + String(d.getUTCMonth() + 1).padStart(2, '0') + '-' + String(d.getUTCDate()).padStart(2, '0');
-  }
-  var s = _celTxt(v), m;
-  if ((m = s.match(/^(\d{4})-(\d{1,2})-(\d{1,2})/))) return m[1] + '-' + m[2].padStart(2, '0') + '-' + m[3].padStart(2, '0');
-  if ((m = s.match(/^(\d{1,2})\/(\d{1,2})\/(\d{4})/))) return m[3] + '-' + m[2].padStart(2, '0') + '-' + m[1].padStart(2, '0');
-  return '';
-}
-function _platDaPlanilha(v) {
-  var s = _celTxt(v).toLowerCase();
-  if (s.indexOf('airbnb') >= 0) return 'Airbnb';
-  if (s.indexOf('booking') >= 0) return 'Booking';
-  return s ? 'Particular' : '';
-}
-function _quartoDaPlanilha(v) {
-  var s = _celTxt(v).toLowerCase();
-  if (!s) return primeiroQuarto();
-  var qs = loadQuartos();
-  var q = qs.filter(function (x) { return (x.nome || '').toLowerCase() === s || x.id === s; })[0];
-  if (!q) {                                                 /* "608" acha "Apto 608" */
-    var num = (s.match(/\d+/) || [''])[0];
-    if (num) q = qs.filter(function (x) { return ((x.nome || '').match(/\d+/) || [''])[0] === num; })[0];
-  }
-  return q ? q.id : null;
-}
-
-/* Colunas: A Código · B Hóspede · C Telefone · D Plataforma · E Quarto · F Check-in · G Check-out ·
-            H Pessoas · I Valor bruto · J Taxa · K Líquido · L Status · M Forma de pagamento · N Observações */
-function _lerLinhasPlanilha(linhas) {
-  var existentes = _reservasTodas();
-  var out = { novas: [], repetidas: [], problemas: [] };
-  var codigosNovos = {};
-  (linhas || []).forEach(function (l, i) {
-    var nLinha = i + 2;
-    var codigo = _celTxt(l[0]).toUpperCase();
-    var hospede = _celTxt(l[1]);
-    if (!codigo && !hospede) return;                        /* linha vazia */
-    var data = _celData(l[5]), checkout = _celData(l[6]);
-    var plat = _platDaPlanilha(l[3]);
-    var valor = _celNum(l[8]);
-    var quarto = _quartoDaPlanilha(l[4]);
-    var nome = hospede || codigo;
-    if (!hospede || !data || !plat || !(valor > 0)) { out.problemas.push('Linha ' + nLinha + ' (' + nome + '): falta hóspede, check-in, plataforma ou valor.'); return; }
-    if (checkout && checkout < data) { out.problemas.push('Linha ' + nLinha + ' (' + nome + '): check-out antes do check-in.'); return; }
-    if (!quarto) { out.problemas.push('Linha ' + nLinha + ' (' + nome + '): não achei o quarto "' + _celTxt(l[4]) + '".'); return; }
-
-    var jaTem = existentes.filter(function (r) {
-      if (codigo) return r.codigo === codigo || (r.obs || '').toUpperCase().indexOf(codigo) >= 0;
-      return (r.hospede || '').toLowerCase() === hospede.toLowerCase() && r.data === data;
-    })[0];
-    if (jaTem || (codigo && codigosNovos[codigo])) { out.repetidas.push(nome); return; }
-
-    var ocupados = [];
-    getDatesInRange(data, checkout).forEach(function (d) {
-      var c = _celula(calKey(quarto, d));
-      if (c && (c.recId || c.status === 'occupied' || c.status === 'reserved' || c.status === 'blocked')) ocupados.push(br(d) + (c.hospede ? ' (' + c.hospede + ')' : ''));
-    });
-    if (ocupados.length) { out.problemas.push('Linha ' + nLinha + ' (' + nome + '): dias já ocupados: ' + ocupados.join(', ') + '.'); return; }
-
-    var taxaPlan = _celNum(l[9]), liqPlan = _celNum(l[10]);
-    var taxa, liquidoManual = false;
-    if (taxaPlan > 0) { taxa = taxaPlan; liquidoManual = true; }
-    else if (liqPlan > 0 && liqPlan <= valor) { taxa = Math.round((valor - liqPlan) * 100) / 100; liquidoManual = true; }
-    else taxa = calcTaxa(plat, valor);
-    var dias = 1;
-    if (checkout && checkout > data) dias = Math.round((new Date(checkout + 'T00:00:00') - new Date(data + 'T00:00:00')) / 86400000);
-    var status = _celTxt(l[11]).toLowerCase().indexOf('pago') === 0 ? 'Pago' : 'Pendente';
-
-    if (codigo) codigosNovos[codigo] = true;
-    out.novas.push({
-      id: uid(), data: data, checkout: checkout, hospede: hospede, telefone: normalizePhone(_celTxt(l[2])), ddi: '',
-      quarto: quarto, plat: plat, dias: dias, pessoas: parseInt(_celNum(l[7])) || 1, valor: valor,
-      taxa: Math.round(taxa * 100) / 100, liquido: Math.round((valor - taxa) * 100) / 100, liquidoManual: liquidoManual,
-      pgto: _celTxt(l[12]), pago: status, obs: _celTxt(l[13]) || (codigo ? plat + ' ' + codigo : ''),
-      mes: getMes(data), codigo: codigo, origem: 'planilha'
-    });
-  });
-  return out;
-}
-
-function _gravarReservasImportadas(novas) {
-  var porAno = {};
-  novas.forEach(function (r) { var y = parseInt(r.data.slice(0, 4)); (porAno[y] = porAno[y] || []).push(r); });
-  Object.keys(porAno).forEach(function (y) {
-    var yr = parseInt(y);
-    _ensureYear(yr);
-    var arr = (_cache[yr].rec || []).concat(porAno[y]);
-    _cache[yr].rec = arr;
-    try { localStorage.setItem('rl_rec_' + yr, JSON.stringify(arr)); } catch (e) {}
-    _pushToFirestore('rec_' + yr, arr);
-  });
-  novas.forEach(function (r) { fillCalendar(r); registrarHospede(r); });
-}
-
-async function importarDaPlanilha() {
-  if (!_firestoreReady) { toast('⏳ Espere o app sincronizar com a nuvem e tente de novo', 3500); return; }
-  var token;
-  try { token = await _pegarTokenPlanilha(); }
-  catch (e) {
-    console.error('Planilha (login):', e);
-    toast(e && e.code === 'auth/popup-closed-by-user' ? 'Importação cancelada.' : '❌ ' + ((e && e.message) || 'Não consegui a permissão do Google'), 4500);
-    return;
-  }
-  toast('🔄 Lendo a planilha…', 2000);
-  var url = 'https://sheets.googleapis.com/v4/spreadsheets/' + PLANILHA_RESERVAS_ID + '/values/' +
-            encodeURIComponent(PLANILHA_RESERVAS_ABA + '!A2:N') + '?valueRenderOption=UNFORMATTED_VALUE&dateTimeRenderOption=FORMATTED_STRING';
-  var resp;
-  try { resp = await fetch(url, { headers: { Authorization: 'Bearer ' + token } }); }
-  catch (e) { toast('📴 Sem internet para ler a planilha', 3500); return; }
-  if (!resp.ok) {
-    var j = await resp.json().catch(function () { return {}; });
-    var msg = (j.error && j.error.message) || ('erro ' + resp.status);
-    console.error('Planilha:', resp.status, msg);
-    if (resp.status === 401) { _tokenPlanilha = null; toast('🔑 A permissão venceu. Toque de novo em Importar.', 4000); return; }
-    if (/has not been used|is disabled|SERVICE_DISABLED/i.test(msg)) { toast('⚠️ Falta ativar a Google Sheets API no projeto do app (passo único).', 6000); return; }
-    toast('❌ Não consegui ler a planilha: ' + msg, 6000);
-    return;
-  }
-  var dados = await resp.json();
-  var r = _lerLinhasPlanilha(dados.values || []);
-  if (!r.novas.length) {
-    var txt = 'Nenhuma reserva nova na planilha.';
-    if (r.repetidas.length) txt += '\n\nJá estavam no app: ' + r.repetidas.join(', ') + '.';
-    if (r.problemas.length) txt += '\n\nNão importei:\n' + r.problemas.map(function (p) { return '• ' + p; }).join('\n');
-    alert(txt);
-    return;
-  }
-  var resumo = r.novas.map(function (x) {
-    return '• ' + x.hospede + ' — ' + br(x.data) + (x.checkout ? ' a ' + br(x.checkout) : '') + ' — ' + quartoNome(x.quarto) +
-           ' — ' + x.plat + ' ' + fmt(x.valor) + ' (líquido ' + fmt(x.liquido) + ') — ' + x.pago;
-  }).join('\n');
-  var pergunta = 'Importar ' + (r.novas.length === 1 ? 'esta reserva' : 'estas ' + r.novas.length + ' reservas') + '?\n\n' + resumo;
-  if (r.repetidas.length) pergunta += '\n\nJá estavam no app (pulo): ' + r.repetidas.join(', ') + '.';
-  if (r.problemas.length) pergunta += '\n\nNão vou importar:\n' + r.problemas.map(function (p) { return '• ' + p; }).join('\n');
-  if (!confirmar(pergunta)) return;
-  _gravarReservasImportadas(r.novas);
-  rerenderAll();
-  toast('✅ ' + (r.novas.length === 1 ? '1 reserva importada' : r.novas.length + ' reservas importadas') + '! Calendário atualizado 📅', 3500);
 }
 
 </script>
